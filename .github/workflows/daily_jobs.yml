@@ -1,0 +1,28 @@
+name: Daily Hybrid Job Digest
+
+on:
+  schedule:
+    - cron: '17 13 * * 1-5' # Weekdays at 13:17 UTC (8:17 AM EST / 9:17 AM EDT, off the top of the hour)
+  workflow_dispatch: # Lets you trigger a test run manually anytime
+
+jobs:
+  run-job-hunter:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run job detector
+        env:
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python job_hunter.py
