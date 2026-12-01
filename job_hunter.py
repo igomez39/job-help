@@ -12,8 +12,11 @@ import ssl
 import time
 from zoneinfo import ZoneInfo
 
+from google import genai
+from google.genai import types
 from jobspy import scrape_jobs
 import pandas as pd
+from pydantic import BaseModel, Field
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -41,7 +44,10 @@ RESULTS_PER_TERM = 15
 HIRINGCAFE_WORKERS = 3
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
-# Broader titles (Data Scientist, Data Engineer, etc.) must also match a health/pharma keyword
+# Minimum Gemini fit score (1-10) required for a job to make your email digest
+MIN_FIT_SCORE = 6
+MAX_JOBS_TO_SCORE = 30  # Caps batch size to keep API calls fast and within free limits
+
 BROAD_TITLES = {
     "senior research analyst",
     "data scientist",
@@ -56,13 +62,24 @@ DOMAIN_RE = re.compile(
 HYBRID_RE = re.compile(r"\bhybrid\b|\b[2-4] days\b|flexible on-site", re.IGNORECASE)
 HIRINGCAFE_MCP_URL = "https://hiringcafe.com/api/mcp"
 NY_TZ = ZoneInfo("America/New_York")
-
-# Matches HiringCafe Markdown headings like: ### [Job Title](https://hiringcafe.com/job/...)
 HC_HEADING_RE = re.compile(r"^###\s+\[([^\]]+)\]\((https?://[^\s)]+)\)")
 
 
 # ==============================================================================
-# 2. HTTP SESSION & HELPERS
+# 2. PYDANTIC SCHEMA FOR GEMINI STRUCTURED OUTPUT
+# ==============================================================================
+class JobFitEvaluation(BaseModel):
+    job_index: int = Field(description="The exact integer index of the job from the input list.")
+    fit_score: int = Field(description="Fit score from 1 (poor fit) to 10 (ideal match for resume and goals).")
+    why_it_fits: str = Field(description="One concise sentence explaining why this role matches or misses the candidate's background.")
+
+
+class BatchEvaluationResult(BaseModel):
+    evaluations: list[JobFitEvaluation]
+
+
+# ==============================================================================
+# 3. HTTP SESSION & HELPERS
 # ==============================================================================
 def build_http_session() -> requests.Session:
     """Create an HTTP Session with retries and backoff on transient errors."""
@@ -122,7 +139,7 @@ def annualize_salary(amount: object, interval: object) -> float | None:
 
 
 # ==============================================================================
-# 3. HIRINGCAFE MCP FETCHER (PARSES MARKDOWN & JSON RESPONSES)
+# 4. HIRINGCAFE MCP FETCHER
 # ==============================================================================
 def initialize_mcp_session(
     session: requests.Session, base_headers: dict[str, str]
@@ -191,7 +208,6 @@ def parse_hiringcafe_markdown(md_text: str) -> list[dict[str, object]]:
         return []
 
     rows: list[dict[str, object]] = []
-    # Split into blocks starting at each "### [Title](URL)" heading
     blocks = re.split(r"(?=^###\s+\[)", md_text, flags=re.MULTILINE)
 
     for block in blocks:
@@ -209,7 +225,6 @@ def parse_hiringcafe_markdown(md_text: str) -> list[dict[str, object]]:
         location = PRIMARY_LOCATION
         block_text = " ".join(lines)
 
-        # Extract company and location from bullet/metadata lines under the heading
         for line in lines[1:]:
             clean_line = line.lstrip("-*• ").strip()
             low = clean_line.lower()
@@ -218,7 +233,6 @@ def parse_hiringcafe_markdown(md_text: str) -> list[dict[str, object]]:
             elif low.startswith("location:"):
                 location = clean_str(clean_line.split(":", 1)[1], PRIMARY_LOCATION)
             elif company == "Unknown" and "**" in clean_line:
-                # Often formatted as "**Company Name** - Location" or "**Company Name**"
                 bold_match = re.search(r"\*\*([^*]+)\*\*", clean_line)
                 if bold_match:
                     company = clean_str(bold_match.group(1), "Unknown")
@@ -231,7 +245,7 @@ def parse_hiringcafe_markdown(md_text: str) -> list[dict[str, object]]:
             "Company": company,
             "Title": title,
             "Location": location,
-            "Annual_Max_Salary": None,  # Already filtered by min_salary in MCP arguments
+            "Annual_Max_Salary": None,
             "URL": url,
             "_context": block_text,
         })
@@ -242,7 +256,7 @@ def parse_hiringcafe_markdown(md_text: str) -> list[dict[str, object]]:
 def parse_mcp_payload(
     raw_json: str, term: str, expected_id: str
 ) -> list[dict[str, object]]:
-    """Parse JSON-RPC responses from HiringCafe (handling Markdown text blocks)."""
+    """Parse JSON-RPC responses from HiringCafe."""
     parsed = json.loads(raw_json)
     messages = parsed if isinstance(parsed, list) else [parsed]
     rows: list[dict[str, object]] = []
@@ -271,8 +285,6 @@ def parse_mcp_payload(
             text_val = item.get("text")
             if not isinstance(text_val, str) or not text_val.strip():
                 continue
-
-            # Parse HiringCafe's Markdown output directly
             rows.extend(parse_hiringcafe_markdown(text_val))
 
     return rows
@@ -363,13 +375,10 @@ def fetch_hiring_cafe_jobs() -> tuple[pd.DataFrame, int]:
 
 
 # ==============================================================================
-# 4. JOBSPY FETCHER (INDEED + LINKEDIN WITHOUT EXTRA DESCRIPTION HITS)
+# 5. JOBSPY FETCHER (INDEED + LINKEDIN)
 # ==============================================================================
 def fetch_jobspy_jobs() -> tuple[pd.DataFrame, int]:
-    """Fetch recent roles from Indeed (and LinkedIn when unblocked) via JobSpy.
-
-    Uses fetch_description=False on LinkedIn to avoid HTTP 429 blocks on cloud IPs.
-    """
+    """Fetch recent roles from Indeed and LinkedIn via JobSpy."""
     frames: list[pd.DataFrame] = []
     failures = 0
 
@@ -382,13 +391,12 @@ def fetch_jobspy_jobs() -> tuple[pd.DataFrame, int]:
                 distance=SEARCH_RADIUS_MILES,
                 results_wanted=RESULTS_PER_TERM,
                 hours_old=HOURS_OLD,
-                fetch_description=False,  # Updated parameter name; prevents LinkedIn 429 burst
+                fetch_description=False,
                 verbose=0,
             )
             if df is not None and not df.empty:
-                df["_search_term"] = term
                 frames.append(df)
-            time.sleep(1.5)  # Polite pause between queries
+            time.sleep(1.5)
         except Exception as exc:
             failures += 1
             print(f"[JobSpy] Query failed for '{term}': {exc}")
@@ -406,7 +414,6 @@ def fetch_jobspy_jobs() -> tuple[pd.DataFrame, int]:
         "max_amount",
         "interval",
         "job_url",
-        "_search_term",
     ]
     aligned = raw.reindex(columns=needed_cols)
 
@@ -415,8 +422,6 @@ def fetch_jobspy_jobs() -> tuple[pd.DataFrame, int]:
     desc_str = aligned["description"].fillna("").astype(str)
     combined_text = title_str + " " + loc_str + " " + desc_str
 
-    # Keep rows mentioning hybrid, OR keep rows where description wasn't fetched
-    # so valid roles aren't dropped just because workplace type wasn't in the title.
     has_desc = desc_str.str.strip() != ""
     hybrid_mask = (~has_desc) | combined_text.str.contains(HYBRID_RE, na=False)
     filtered = aligned[hybrid_mask].copy()
@@ -448,7 +453,7 @@ def fetch_jobspy_jobs() -> tuple[pd.DataFrame, int]:
 
 
 # ==============================================================================
-# 5. CLEANING, DOMAIN FILTER & DEDUPLICATION
+# 6. CLEANING, DOMAIN FILTER & DEDUPLICATION
 # ==============================================================================
 def clean_and_filter(df: pd.DataFrame) -> pd.DataFrame:
     """Deduplicate, enforce health/pharma relevance on broad titles, and filter pay."""
@@ -476,8 +481,6 @@ def clean_and_filter(df: pd.DataFrame) -> pd.DataFrame:
     deduped = pd.concat([with_url, without_url], ignore_index=True)
     deduped = deduped.drop_duplicates(subset=["_norm_company", "_norm_title"])
 
-    # Keep specialized HEOR/biostat titles automatically; for generic titles like
-    # "Data Scientist" or "Data Engineer", require a health/pharma/clinical keyword.
     def is_relevant_domain(row: pd.Series) -> bool:
         title_low = row["_norm_title"]
         is_broad = any(bt in title_low for bt in BROAD_TITLES)
@@ -492,13 +495,85 @@ def clean_and_filter(df: pd.DataFrame) -> pd.DataFrame:
     filtered = deduped[salaries.isna() | (salaries >= MIN_SALARY)]
 
     return filtered.drop(
-        columns=["_norm_url", "_norm_company", "_norm_title", "_norm_loc", "_context"],
+        columns=["_norm_url", "_norm_company", "_norm_title", "_norm_loc"],
         errors="ignore",
     ).reset_index(drop=True)
 
 
 # ==============================================================================
-# 6. EMAIL DELIVERY
+# 7. GEMINI SEMANTIC RESUME SCORING
+# ==============================================================================
+def score_jobs_with_gemini(
+    df: pd.DataFrame, api_key: str, resume_summary: str
+) -> pd.DataFrame:
+    """Use Gemini 2.5 Flash to score candidate jobs against your resume summary."""
+    if df.empty:
+        return df
+
+    candidates = df.head(MAX_JOBS_TO_SCORE).copy().reset_index(drop=True)
+    job_snippets = []
+    for idx, row in candidates.iterrows():
+        context_preview = clean_str(row.get("_context", ""))[:600]
+        job_snippets.append(
+            f"Index {idx}: Title='{row['Title']}' | Company='{row['Company']}' | "
+            f"Location='{row['Location']}' | Details='{context_preview}'"
+        )
+
+    prompt = f"""You are an expert career advisor in health economics (HEOR), biostatistics, and healthcare data science.
+Evaluate each job listing below against the candidate's resume summary and career goals.
+
+CANDIDATE RESUME & PREFERENCES:
+{resume_summary}
+
+JOB LISTINGS:
+{chr(10).join(job_snippets)}
+
+Score each job from 1 to 10 (where 8-10 is an ideal fit for their Master's in Statistics, 3 years of experience, health/pharma research focus, and work-life balance; 6-7 is a solid match; 1-5 is too junior, too senior/director-level, wrong domain, or poor fit).
+Provide a crisp, specific 1-sentence reason for each score."""
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=BatchEvaluationResult,
+                temperature=0.2,
+            ),
+        )
+        parsed = BatchEvaluationResult.model_validate_json(response.text)
+        eval_map = {item.job_index: item for item in parsed.evaluations}
+
+        scores = []
+        reasons = []
+        for idx in range(len(candidates)):
+            ev = eval_map.get(idx)
+            if ev:
+                scores.append(ev.fit_score)
+                reasons.append(clean_str(ev.why_it_fits, "Matched search criteria."))
+            else:
+                scores.append(6)
+                reasons.append("Matched domain and title criteria.")
+
+        candidates["Fit_Score"] = scores
+        candidates["Why_It_Fits"] = reasons
+
+        # Filter out low-scoring roles and sort highest fit first
+        qualified = candidates[candidates["Fit_Score"] >= MIN_FIT_SCORE].copy()
+        qualified = qualified.sort_values(by="Fit_Score", ascending=False)
+        return qualified.drop(columns=["_context"], errors="ignore").reset_index(drop=True)
+
+    except Exception as exc:
+        # Fallback: if Gemini API hits a transient error, still send un-scored matches
+        print(f"[Gemini] Scoring warning (sending unfiltered matches): {exc}")
+        candidates["Fit_Score"] = "-"
+        candidates["Why_It_Fits"] = "Matched title and domain criteria (AI scoring unavailable)."
+        return candidates.drop(columns=["_context"], errors="ignore").reset_index(drop=True)
+
+
+# ==============================================================================
+# 8. EMAIL DELIVERY
 # ==============================================================================
 def send_email_digest(
     df: pd.DataFrame,
@@ -512,21 +587,23 @@ def send_email_digest(
     days_back = max(1, (HOURS_OLD + 23) // 24)
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Hybrid Research & HEOR Digest ({len(df)} Roles) - {today_str}"
+    msg["Subject"] = f"Tailored HEOR & Research Digest ({len(df)} Roles) - {today_str}"
     msg["From"] = sender_email
     msg["To"] = recipient_email
 
     header_line = (
-        f"Daily Hybrid Matches - NYC & NJ (${MIN_SALARY:,}+ target) - {today_str}"
+        f"Top Resume-Matched Roles - NYC & NJ (${MIN_SALARY:,}+ target) - {today_str}"
     )
     rows_html: list[str] = []
     plain_lines: list[str] = [header_line, ""]
 
     for r in df.itertuples(index=False):
+        score_str = f"{r.Fit_Score}/10" if str(r.Fit_Score) != "-" else "-"
         source = clean_str(r.Source, "Unknown")
         company = clean_str(r.Company, "Unknown")
         title = clean_str(r.Title, "Untitled Role")
         location = clean_str(r.Location, PRIMARY_LOCATION)
+        why = clean_str(r.Why_It_Fits, "")
         link = safe_url(r.URL)
 
         apply_cell = (
@@ -535,18 +612,19 @@ def send_email_digest(
         rows_html.append(
             "<tr>"
             + "".join(
-                f"<td>{escape(v)}</td>" for v in (source, company, title, location)
+                f"<td>{escape(v)}</td>"
+                for v in (score_str, source, company, title, location, why)
             )
             + f"<td>{apply_cell}</td></tr>"
         )
         plain_lines.append(
-            f"- [{source}] {title} at {company} ({location}) -> {link or 'N/A'}"
+            f"- [{score_str} | {source}] {title} at {company} ({location}) - {why} -> {link or 'N/A'}"
         )
 
     html_table = (
         '<table border="1" cellpadding="6">'
-        "<tr><th>Source</th><th>Company</th><th>Title</th>"
-        "<th>Location</th><th>Apply</th></tr>"
+        "<tr><th>Fit</th><th>Source</th><th>Company</th><th>Title</th>"
+        "<th>Location</th><th>Why It Fits</th><th>Apply</th></tr>"
         + "".join(rows_html)
         + "</table>"
     )
@@ -554,8 +632,8 @@ def send_email_digest(
     html_body = f"""\
 <html>
   <body style="font-family: Arial, sans-serif; color: #222;">
-    <h3>Daily Hybrid Matches - NYC &amp; NJ (${MIN_SALARY:,}+ target)</h3>
-    <p>Recent roles matched within roughly the past {days_back} day(s) ({HOURS_OLD}h lookback):</p>
+    <h3>Top Resume-Matched Hybrid Roles - NYC &amp; NJ (${MIN_SALARY:,}+ target)</h3>
+    <p>Roles matched within roughly the past {days_back} day(s) ({HOURS_OLD}h lookback) and scored against your resume:</p>
     {html_table}
   </body>
 </html>
@@ -571,17 +649,19 @@ def send_email_digest(
         server.login(sender_email, app_password)
         server.send_message(msg)
 
-    print(f"Digest sent with {len(df)} roles.")
+    print(f"Digest sent with {len(df)} tailored roles.")
 
 
 # ==============================================================================
-# 7. MAIN ENTRY POINT
+# 9. MAIN ENTRY POINT
 # ==============================================================================
 def main() -> None:
-    """Coordinate scraping, filtering, alerting, and exit status reporting."""
+    """Coordinate scraping, filtering, Gemini resume scoring, and email delivery."""
     sender_email = os.environ["EMAIL_USER"]
     app_password = os.environ["EMAIL_PASS"]
     recipient_email = os.environ["EMAIL_TO"]
+    gemini_api_key = os.environ["GEMINI_API_KEY"]
+    resume_summary = os.environ["RESUME_SUMMARY"]
 
     hc_df, hc_failures = fetch_hiring_cafe_jobs()
     js_df, js_failures = fetch_jobspy_jobs()
@@ -591,7 +671,6 @@ def main() -> None:
         f"JobSpy: {len(js_df)} rows ({js_failures}/{len(SEARCH_TERMS)} failed)"
     )
 
-    # Fail only if BOTH sources completely failed to return any data
     both_failed = (hc_failures >= len(SEARCH_TERMS) and hc_df.empty) and (
         js_failures >= len(SEARCH_TERMS) and js_df.empty
     )
@@ -602,10 +681,16 @@ def main() -> None:
     matches = clean_and_filter(combined)
 
     if matches.empty:
-        print("No matching roles found for this run.")
+        print("No matching roles found before resume scoring.")
         return
 
-    send_email_digest(matches, sender_email, app_password, recipient_email)
+    tailored_matches = score_jobs_with_gemini(matches, gemini_api_key, resume_summary)
+
+    if tailored_matches.empty:
+        print(f"No roles scored {MIN_FIT_SCORE}/10 or higher against your resume.")
+        return
+
+    send_email_digest(tailored_matches, sender_email, app_password, recipient_email)
 
 
 if __name__ == "__main__":
