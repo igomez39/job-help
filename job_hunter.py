@@ -1,6 +1,3 @@
-Here is `job_hunter.py` with expanded, plain-language comments explaining why each block exists, what edge cases it handles, and how data moves from search to email. No behavior or logic was changed.
-
-```python
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 from datetime import datetime
